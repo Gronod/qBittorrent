@@ -38,6 +38,9 @@
 #include <libtorrent/file_storage.hpp>
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/version.hpp>
+#ifdef QBT_USES_LIBTORRENT2
+#include <libtorrent/settings_pack.hpp>
+#endif
 
 #include <QtSystemDetection>
 #include <QDirIterator>
@@ -257,13 +260,20 @@ void TorrentCreator::run()
                 newTorrent.add_tracker(tracker.trimmed().toStdString(), tier);
         }
 
-        // calculate the hash for all pieces
-        lt::set_piece_hashes(newTorrent, parentPath.toString().toStdString()
-            , [this, &newTorrent](const lt::piece_index_t n)
+        const auto progressCallback = [this, &newTorrent](const lt::piece_index_t n)
         {
             checkInterruptionRequested();
             sendProgressSignal(LT::toUnderlyingType(n), newTorrent.num_pieces());
-        });
+        };
+
+        // calculate the hash for all pieces
+#ifdef QBT_USES_LIBTORRENT2
+        lt::settings_pack settings;
+        settings.set_int(lt::settings_pack::hashing_threads, std::max(m_params.hashingThreads, 1));
+        lt::set_piece_hashes(newTorrent, parentPath.toString().toStdString(), settings, progressCallback);
+#else
+        lt::set_piece_hashes(newTorrent, parentPath.toString().toStdString(), progressCallback);
+#endif
 
         // Set qBittorrent as creator and add user comment to
         // torrent_info structure

@@ -60,6 +60,7 @@ namespace BitTorrent
         int paddedFileSizeLimit = 0;
 #endif
         int pieceSize = 0;
+        int hashingThreads = 1;
         Path sourcePath;
         Path torrentFilePath;
         QString comment;

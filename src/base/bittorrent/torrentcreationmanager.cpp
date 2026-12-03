@@ -29,6 +29,7 @@
 
 #include "torrentcreationmanager.h"
 
+#include <algorithm>
 #include <utility>
 
 #include <boost/multi_index_container.hpp>
@@ -36,6 +37,7 @@
 #include <boost/multi_index/key.hpp>
 #include <boost/multi_index/ordered_index.hpp>
 
+#include <QThread>
 #include <QUuid>
 
 #define SETTINGS_KEY(name) u"TorrentCreator/Manager/" name
@@ -57,7 +59,7 @@ namespace BitTorrent
 BitTorrent::TorrentCreationManager::TorrentCreationManager(IApplication *app, QObject *parent)
     : ApplicationComponent(app, parent)
     , m_maxTasks {SETTINGS_KEY(u"MaxTasks"_s), 256}
-    , m_numThreads {SETTINGS_KEY(u"NumThreads"_s), 1}
+    , m_numThreads {SETTINGS_KEY(u"NumThreads"_s), std::max(QThread::idealThreadCount(), 1)}
     , m_tasks {std::make_unique<TaskSet>()}
     , m_threadPool(this)
 {

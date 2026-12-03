@@ -34,8 +34,9 @@
 #include <QStringList>
 #include <QUrl>
 
-#include "base/global.h"
+#include "base/bittorrent/session.h"
 #include "base/bittorrent/torrentcreationmanager.h"
+#include "base/global.h"
 #include "base/preferences.h"
 #include "base/utils/datetime.h"
 #include "base/utils/io.h"
@@ -45,6 +46,7 @@
 const QString KEY_COMMENT = u"comment"_s;
 const QString KEY_ERROR_MESSAGE = u"errorMessage"_s;
 const QString KEY_FORMAT = u"format"_s;
+const QString KEY_HASHING_THREADS = u"hashingThreads"_s;
 const QString KEY_IGNORE_DOTFILES = u"ignoreDotfiles"_s;
 const QString KEY_OPTIMIZE_ALIGNMENT = u"optimizeAlignment"_s;
 const QString KEY_PADDED_FILE_SIZE_LIMIT = u"paddedFileSizeLimit"_s;
@@ -141,6 +143,7 @@ void TorrentCreatorController::addTaskAction()
         .paddedFileSizeLimit = parseInt(params()[KEY_PADDED_FILE_SIZE_LIMIT]).value_or(-1),
 #endif
         .pieceSize = parseInt(params()[KEY_PIECE_SIZE]).value_or(0),
+        .hashingThreads = BitTorrent::Session::instance()->hashingThreads(),
         .sourcePath = Path(params()[KEY_SOURCE_PATH]),
         .torrentFilePath = Path(params()[KEY_TORRENT_FILE_PATH]),
         .comment = params()[KEY_COMMENT],
@@ -176,6 +179,7 @@ void TorrentCreatorController::statusAction()
             {KEY_TASK_ID, task->id()},
             {KEY_SOURCE_PATH, task->params().sourcePath.toString()},
             {KEY_PIECE_SIZE, task->params().pieceSize},
+            {KEY_HASHING_THREADS, task->params().hashingThreads},
             {KEY_IGNORE_DOTFILES, task->params().ignoreDotfiles},
             {KEY_PRIVATE, task->params().isPrivate},
             {KEY_TIME_ADDED, Utils::DateTime::toSecsSinceEpoch(task->timeAdded())},

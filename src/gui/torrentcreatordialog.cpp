@@ -317,6 +317,7 @@ void TorrentCreatorDialog::onCreateButtonClicked()
         .paddedFileSizeLimit = getPaddedFileSizeLimit(),
 #endif
         .pieceSize = getPieceSize(),
+        .hashingThreads = BitTorrent::Session::instance()->hashingThreads(),
         .sourcePath = inputPath,
         .torrentFilePath = destPath,
         .comment = m_ui->txtComment->toPlainText(),
