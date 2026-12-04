@@ -48,6 +48,7 @@
 #include <QTimer>
 
 #include "base/bittorrent/session.h"
+#include "base/bittorrent/torrentcreationmanager.h"
 #include "base/global.h"
 #include "base/interfaces/iapplication.h"
 #include "base/net/downloadmanager.h"
@@ -86,6 +87,12 @@ const QString KEY_FILE_METADATA_SIZE = u"size"_s;
 const QString KEY_FILE_METADATA_CREATION_DATE = u"creation_date"_s;
 const QString KEY_FILE_METADATA_LAST_ACCESS_DATE = u"last_access_date"_s;
 const QString KEY_FILE_METADATA_LAST_MODIFICATION_DATE = u"last_modification_date"_s;
+
+AppController::AppController(BitTorrent::TorrentCreationManager *torrentCreationManager, IApplication *app, QObject *parent)
+    : APIController(app, parent)
+    , m_torrentCreationManager {torrentCreationManager}
+{
+}
 
 void AppController::webapiVersionAction()
 {
@@ -447,6 +454,8 @@ void AppController::preferencesAction()
     data[u"start_paused"_s] = session->isStartPaused();
     // Session shutdown timeout
     data[u"shutdown_timeout"_s] = session->shutdownTimeout();
+    // Concurrent torrent creation tasks
+    data[u"torrent_creation_concurrent_tasks"_s] = m_torrentCreationManager->numThreads();
 
     // libtorrent preferences
     // Bdecode depth limit
@@ -1133,6 +1142,9 @@ void AppController::setPreferencesAction()
         if (ok && (timeout >= -1))
             session->setShutdownTimeout(timeout);
     }
+    // Concurrent torrent creation tasks
+    if (hasKey(u"torrent_creation_concurrent_tasks"_s))
+        m_torrentCreationManager->setNumThreads(it.value().toInt());
 
     // libtorrent preferences
     // Bdecode depth limit

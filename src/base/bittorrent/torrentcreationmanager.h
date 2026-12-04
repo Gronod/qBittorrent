@@ -51,6 +51,9 @@ namespace BitTorrent
         explicit TorrentCreationManager(IApplication *app, QObject *parent = nullptr);
         ~TorrentCreationManager() override;
 
+        int numThreads() const;
+        void setNumThreads(int numThreads);
+
         std::shared_ptr<TorrentCreationTask> createTask(const TorrentCreatorParams &params, bool startSeeding = true);
         std::shared_ptr<TorrentCreationTask> getTask(const QString &id) const;
         QList<std::shared_ptr<TorrentCreationTask>> tasks() const;

@@ -71,6 +71,18 @@ BitTorrent::TorrentCreationManager::TorrentCreationManager(IApplication *app, QO
 
 BitTorrent::TorrentCreationManager::~TorrentCreationManager() = default;
 
+int BitTorrent::TorrentCreationManager::numThreads() const
+{
+    return m_threadPool.maxThreadCount();
+}
+
+void BitTorrent::TorrentCreationManager::setNumThreads(const int numThreads)
+{
+    const int clampedNumThreads = std::clamp(numThreads, 1, 1024);
+    m_numThreads = clampedNumThreads;
+    m_threadPool.setMaxThreadCount(clampedNumThreads);
+}
+
 std::shared_ptr<BitTorrent::TorrentCreationTask> BitTorrent::TorrentCreationManager::createTask(const TorrentCreatorParams &params, const bool startSeeding)
 {
     if (std::cmp_greater_equal(m_tasks->size(), m_maxTasks.get()))

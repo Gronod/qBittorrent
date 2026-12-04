@@ -1503,6 +1503,14 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
                         <input type="text" id="sessionShutdownTimeout" style="width: 15em;">&nbsp;&nbsp;QBT_TR_HTML(sec)QBT_TR[CONTEXT=OptionsDialog]
                     </td>
                 </tr>
+                <tr>
+                    <td>
+                        <label for="torrentCreationConcurrentTasks">QBT_TR_HTML(Concurrent torrent creation tasks:)QBT_TR[CONTEXT=OptionsDialog]</label>
+                    </td>
+                    <td>
+                        <input type="text" id="torrentCreationConcurrentTasks" style="width: 15em;">
+                    </td>
+                </tr>
             </tbody>
         </table>
     </fieldset>
@@ -2944,6 +2952,7 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
                     document.getElementById("pythonExecutablePath").value = pref.python_executable_path;
                     document.getElementById("startPaused").checked = pref.start_paused;
                     document.getElementById("sessionShutdownTimeout").value = pref.shutdown_timeout;
+                    document.getElementById("torrentCreationConcurrentTasks").value = pref.torrent_creation_concurrent_tasks;
                     // libtorrent section
                     document.getElementById("bdecodeDepthLimit").value = pref.bdecode_depth_limit;
                     document.getElementById("bdecodeTokenLimit").value = pref.bdecode_token_limit;
@@ -3473,6 +3482,14 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
                 return;
             }
             settings["shutdown_timeout"] = shutdownTimeout;
+
+            const torrentCreationConcurrentTasksStr = document.getElementById("torrentCreationConcurrentTasks").value.trim();
+            const torrentCreationConcurrentTasks = Number(torrentCreationConcurrentTasksStr);
+            if (!Number.isInteger(torrentCreationConcurrentTasks) || (torrentCreationConcurrentTasks < 1) || (torrentCreationConcurrentTasks > 1024)) {
+                alert("QBT_TR_JS(Concurrent torrent creation tasks must be between 1 and 1024.)QBT_TR[CONTEXT=HttpServer]");
+                return;
+            }
+            settings["torrent_creation_concurrent_tasks"] = torrentCreationConcurrentTasks;
 
             // libtorrent section
             settings["bdecode_depth_limit"] = Number(document.getElementById("bdecodeDepthLimit").value);

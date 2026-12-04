@@ -971,7 +971,11 @@ void WebApplication::sessionStartImpl(const QString &sessionId, const WebSession
     if (sessionType == WebSessionType::CookieBased)
         m_cookieBasedSessionStateChange = SessionStateChange::Start;
 
-    m_currentSession->registerAPIController(u"app"_s, [app = app(), parent = m_currentSession] { return new AppController(app, parent); });
+    m_currentSession->registerAPIController(u"app"_s
+            , [app = app(), parent = m_currentSession, torrentCreationManager = m_torrentCreationManager]
+    {
+        return new AppController(torrentCreationManager, app, parent);
+    });
     m_currentSession->registerAPIController(u"log"_s, [app = app(), parent = m_currentSession] { return new LogController(app, parent); });
     m_currentSession->registerAPIController(u"rss"_s, [app = app(), parent = m_currentSession] { return new RSSController(app, parent); });
     m_currentSession->registerAPIController(u"torrents"_s, [app = app(), parent = m_currentSession] { return new TorrentsController(app, parent); });

@@ -32,13 +32,18 @@
 
 #include "apicontroller.h"
 
+namespace BitTorrent
+{
+    class TorrentCreationManager;
+}
+
 class AppController : public APIController
 {
     Q_OBJECT
     Q_DISABLE_COPY_MOVE(AppController)
 
 public:
-    using APIController::APIController;
+    AppController(BitTorrent::TorrentCreationManager *torrentCreationManager, IApplication *app, QObject *parent = nullptr);
 
 private slots:
     void webapiVersionAction();
@@ -59,4 +64,7 @@ private slots:
 
     void networkInterfaceListAction();
     void networkInterfaceAddressListAction();
+
+private:
+    BitTorrent::TorrentCreationManager *m_torrentCreationManager = nullptr;
 };
