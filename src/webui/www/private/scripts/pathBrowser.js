@@ -41,6 +41,11 @@ window.qBittorrent.PathBrowser ??= (() => {
             choose: choose,
             parsePath: parsePath,
             buildPath: buildPath,
+            isSameOrDescendant: isSameOrDescendant,
+            relativePath: relativePath,
+            isFilesystemRoot: isFilesystemRoot,
+            canConfirmSelection: canConfirmSelection,
+            serializeRelativePath: serializeRelativePath,
             fetchDirectoryContent: fetchDirectoryContent
         };
     };
@@ -94,14 +99,67 @@ window.qBittorrent.PathBrowser ??= (() => {
         return parsedPath.root + parsedPath.names.slice(0, count).join(parsedPath.separator);
     };
 
+    const comparableRoot = (root) => {
+        const drive = root.match(/^([a-z]:)[/\\]$/i);
+        if (drive !== null)
+            return drive[1].toUpperCase();
+
+        if (root.startsWith("\\\\"))
+            return root.toLowerCase();
+
+        return root;
+    };
+
+    const isWindowsRoot = (root) => {
+        return (root.match(/^([a-z]:)[/\\]$/i) !== null) || root.startsWith("\\\\");
+    };
+
+    const isSameOrDescendant = (path, rootPath) => {
+        if (comparableRoot(path.root) !== comparableRoot(rootPath.root))
+            return false;
+        if (path.names.length < rootPath.names.length)
+            return false;
+
+        const ignoreCase = isWindowsRoot(rootPath.root);
+        for (const [index, name] of rootPath.names.entries()) {
+            const namesAreEqual = ignoreCase
+                ? path.names[index].toLowerCase() === name.toLowerCase()
+                : path.names[index] === name;
+            if (!namesAreEqual)
+                return false;
+        }
+        return true;
+    };
+
+    const serializeRelativePath = (names) => {
+        return names.join("/");
+    };
+
+    const isFilesystemRoot = (parsedPath) => {
+        return (parsedPath !== null) && (parsedPath.names.length === 0);
+    };
+
+    const canConfirmSelection = (selectedFileCount, currentPath) => {
+        return (selectedFileCount > 0) && (currentPath !== null);
+    };
+
+    const relativePath = (path, rootPath) => {
+        if (!isSameOrDescendant(path, rootPath))
+            return null;
+        return serializeRelativePath(path.names.slice(rootPath.names.length));
+    };
+
     // `entries` is `null` if the request fails, otherwise a list of `{ name, type }` with type "dir" or "file".
-    const fetchDirectoryContent = async (dirPath, mode) => {
+    const fetchDirectoryContent = async (dirPath, mode, { includeHidden = false } = {}) => {
         const url = new URL("api/v2/app/getDirectoryContent", window.location);
-        url.search = new URLSearchParams({
+        const parameters = {
             dirPath: dirPath,
             mode: mode,
             withMetadata: true
-        });
+        };
+        if (includeHidden === true)
+            parameters.includeHidden = true;
+        url.search = new URLSearchParams(parameters);
 
         const response = await fetch(url, {
             method: "GET",
@@ -115,10 +173,18 @@ window.qBittorrent.PathBrowser ??= (() => {
     };
 
     // The dialog is created in the main window, so that it also covers iframe dialogs.
-    const open = ({ path, mode, onSelect }) => {
+    const open = ({ path, mode, onSelect, multiple = false, rootPath = path, includeHidden = false, selectedFiles = [] }) => {
         const host = window.parent.qBittorrent?.PathBrowser;
         if ((host !== undefined) && (host !== window.qBittorrent.PathBrowser)) {
-            host.open({ path: path, mode: mode, onSelect: onSelect });
+            host.open({
+                path: path,
+                mode: mode,
+                onSelect: onSelect,
+                multiple: multiple,
+                rootPath: rootPath,
+                includeHidden: includeHidden,
+                selectedFiles: selectedFiles
+            });
             return;
         }
 
@@ -127,16 +193,24 @@ window.qBittorrent.PathBrowser ??= (() => {
 
         pendingCallback = onSelect;
 
+        let title = "QBT_TR_JS(Choose a file or folder)QBT_TR[CONTEXT=PathBrowser]";
+        if (multiple === true)
+            title = "QBT_TR_JS(Select files)QBT_TR[CONTEXT=PathBrowser]";
+        else if (mode === "dirs")
+            title = "QBT_TR_JS(Choose a folder)QBT_TR[CONTEXT=PathBrowser]";
+
         new MochaUI.Modal({
             ...window.qBittorrent.Dialog.baseModalOptions,
             id: windowId,
-            title: (mode === "dirs")
-                ? "QBT_TR_JS(Choose a folder)QBT_TR[CONTEXT=PathBrowser]"
-                : "QBT_TR_JS(Choose a file or folder)QBT_TR[CONTEXT=PathBrowser]",
+            title: title,
             contentURL: "views/pathbrowser.html?v=${CACHEID}",
             data: {
                 path: path,
-                mode: mode
+                mode: mode,
+                multiple: multiple,
+                rootPath: rootPath,
+                includeHidden: includeHidden,
+                selectedFiles: selectedFiles
             },
             width: Math.min(560, window.innerWidth - 20),
             height: Math.min(420, window.innerHeight - 75),

@@ -32,12 +32,18 @@
 #include "torrentcreatordialog.h"
 
 #include <functional>
+#include <optional>
 
+#include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
+#include <QFileInfo>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QSet>
+#include <QSignalBlocker>
 #include <QThread>
 #include <QThreadPool>
 #include <QUrl>
@@ -64,6 +70,23 @@ namespace
 #else
     const QFileDialog::Options FILE_DIALOG_OPTIONS {};
 #endif
+
+    bool isRootDirectory(const Path &path)
+    {
+        if (QDir(path.data()).isRoot() || path.parentPath().isEmpty())
+            return true;
+
+#ifdef Q_OS_WIN
+        if (path.data().startsWith(u"//"))
+            return (path.data().split(u'/', Qt::SkipEmptyParts).size() <= 2);
+#endif
+        return false;
+    }
+
+    QString pathKey(const Path &path)
+    {
+        return ((Path::CASE_SENSITIVITY == Qt::CaseInsensitive) ? path.data().toCaseFolded() : path.data());
+    }
 
     class PieceCalculationThread final : public QThread
     {
@@ -132,9 +155,24 @@ TorrentCreatorDialog::TorrentCreatorDialog(QWidget *parent, const Path &defaultP
 
     m_ui->buttonBox->button(QDialogButtonBox::Ok)->setText(tr("Create Torrent"));
     m_ui->textInputPath->setMode(FileSystemPathEdit::Mode::ReadOnly);
+    m_ui->removeSelectedFilesButton->setEnabled(false);
+    m_ui->clearSelectedFilesButton->setEnabled(false);
 
+    connect(m_ui->textInputPath, &FileSystemPathEdit::selectedPathChanged, this, [this](const Path &)
+    {
+        m_selectedFiles.clear();
+        updateExplicitSelectionUi();
+        updateProgressBar(0);
+    });
     connect(m_ui->addFileButton, &QPushButton::clicked, this, &TorrentCreatorDialog::onAddFileButtonClicked);
     connect(m_ui->addFolderButton, &QPushButton::clicked, this, &TorrentCreatorDialog::onAddFolderButtonClicked);
+    connect(m_ui->addSelectedFilesButton, &QPushButton::clicked, this, &TorrentCreatorDialog::onAddSelectedFilesButtonClicked);
+    connect(m_ui->removeSelectedFilesButton, &QPushButton::clicked, this, &TorrentCreatorDialog::onRemoveSelectedFilesButtonClicked);
+    connect(m_ui->clearSelectedFilesButton, &QPushButton::clicked, this, &TorrentCreatorDialog::onClearSelectedFilesButtonClicked);
+    connect(m_ui->selectedFilesList, &QListWidget::itemSelectionChanged, this, [this]()
+    {
+        m_ui->removeSelectedFilesButton->setEnabled(!m_ui->selectedFilesList->selectedItems().isEmpty());
+    });
     connect(m_ui->buttonBox, &QDialogButtonBox::accepted, this, &TorrentCreatorDialog::onCreateButtonClicked);
     connect(m_ui->buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(m_ui->buttonCalcTotalPieces, &QPushButton::clicked, this, &TorrentCreatorDialog::onCalculatePiecesButtonClicked);
@@ -163,8 +201,17 @@ TorrentCreatorDialog::~TorrentCreatorDialog()
 
 void TorrentCreatorDialog::updateInputPath(const Path &path)
 {
-    if (path.isEmpty()) return;
-    m_ui->textInputPath->setSelectedPath(path);
+    if (path.isEmpty() || m_isCreatingTorrent) return;
+
+    if (m_ui->textInputPath->selectedPath() != path)
+    {
+        m_isExplicitSelection = false;
+        m_ui->textInputPath->setSelectedPath(path);
+        return;
+    }
+
+    // Selecting the same path through a legacy workflow still leaves explicit mode.
+    clearExplicitSelection();
     updateProgressBar(0);
 }
 
@@ -181,6 +228,141 @@ void TorrentCreatorDialog::onAddFileButtonClicked()
     const QString oldPath = m_ui->textInputPath->selectedPath().data();
     const Path path {QFileDialog::getOpenFileName(this, tr("Select file"), oldPath, QString(), nullptr, FILE_DIALOG_OPTIONS)};
     updateInputPath(path);
+}
+
+void TorrentCreatorDialog::onAddSelectedFilesButtonClicked()
+{
+    const Path sourcePath {m_ui->textInputPath->selectedPath()};
+    if (sourcePath.isEmpty())
+    {
+        QMessageBox::information(this, tr("Select files"), tr("Select a folder first."));
+        return;
+    }
+
+    const Path sourceRoot {QFileInfo(sourcePath.data()).absoluteFilePath()};
+    if (!Utils::Fs::isDir(sourceRoot) || isRootDirectory(sourceRoot))
+    {
+        QMessageBox::information(this, tr("Select files"), tr("Select a non-root folder first."));
+        return;
+    }
+
+    QFileDialog fileDialog(this, tr("Select files"), sourceRoot.data());
+    QFileDialog::Options fileDialogOptions = FILE_DIALOG_OPTIONS;
+#ifdef Q_OS_WIN
+    fileDialogOptions |= QFileDialog::DontUseNativeDialog;
+#endif
+    fileDialog.setOptions(fileDialogOptions);
+    fileDialog.setFileMode(QFileDialog::ExistingFiles);
+    fileDialog.setAcceptMode(QFileDialog::AcceptOpen);
+    fileDialog.setFilter(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
+    if (fileDialog.exec() != QDialog::Accepted)
+        return;
+
+    const QStringList fileNames = fileDialog.selectedFiles();
+    if (fileNames.isEmpty())
+        return;
+
+    QSet<QString> selectedPathKeys;
+    for (const Path &filePath : m_selectedFiles)
+        selectedPathKeys.insert(pathKey(filePath));
+
+    PathList selectedPaths;
+    for (const QString &fileName : fileNames)
+    {
+        const Path filePath {QFileInfo(fileName).absoluteFilePath()};
+        if (!filePath.hasAncestor(sourceRoot))
+        {
+            QMessageBox::warning(this, tr("Invalid selection")
+                , tr("All selected files must be inside the selected folder."));
+            return;
+        }
+        const QString key = pathKey(filePath);
+        if (!selectedPathKeys.contains(key))
+        {
+            selectedPathKeys.insert(key);
+            selectedPaths.append(filePath);
+        }
+    }
+
+    m_selectedFiles.append(selectedPaths);
+    m_isExplicitSelection = true;
+    updateExplicitSelectionUi();
+    updateProgressBar(0);
+}
+
+void TorrentCreatorDialog::onRemoveSelectedFilesButtonClicked()
+{
+    for (int index = m_ui->selectedFilesList->count() - 1; index >= 0; --index)
+    {
+        if (m_ui->selectedFilesList->item(index)->isSelected())
+            m_selectedFiles.removeAt(index);
+    }
+    updateExplicitSelectionUi();
+    updateProgressBar(0);
+}
+
+void TorrentCreatorDialog::onClearSelectedFilesButtonClicked()
+{
+    m_selectedFiles.clear();
+    updateExplicitSelectionUi();
+    updateProgressBar(0);
+}
+
+void TorrentCreatorDialog::clearExplicitSelection()
+{
+    m_selectedFiles.clear();
+    m_isExplicitSelection = false;
+    updateExplicitSelectionUi();
+}
+
+void TorrentCreatorDialog::updateExplicitSelectionUi()
+{
+    const Path sourceRoot {QFileInfo(m_ui->textInputPath->selectedPath().data()).absoluteFilePath()};
+    QSet<QString> selectedRelativePathKeys;
+    for (const QListWidgetItem *item : m_ui->selectedFilesList->selectedItems())
+        selectedRelativePathKeys.insert(pathKey(Path(item->text())));
+
+    {
+        const QSignalBlocker signalBlocker {m_ui->selectedFilesList};
+        m_ui->selectedFilesList->clear();
+        for (const Path &filePath : m_selectedFiles)
+        {
+            const Path relativePath = sourceRoot.relativePathOf(filePath);
+            auto *item = new QListWidgetItem(relativePath.data(), m_ui->selectedFilesList);
+            item->setSelected(selectedRelativePathKeys.contains(pathKey(relativePath)));
+        }
+    }
+
+    m_ui->selectedFilesCountLabel->setText(tr("Selected files: %1").arg(m_selectedFiles.size()));
+    // An empty explicit list must not fall back to sharing the whole folder.
+    m_ui->explicitSelectionWidget->setVisible(m_isExplicitSelection);
+    m_ui->checkIgnoreDotfiles->setEnabled(!m_isExplicitSelection);
+    m_ui->clearSelectedFilesButton->setEnabled(!m_selectedFiles.isEmpty());
+    m_ui->removeSelectedFilesButton->setEnabled(!m_ui->selectedFilesList->selectedItems().isEmpty());
+    m_ui->labelTotalPieces->setText(QString::number(0));
+    ++m_pieceCalculationGeneration;
+}
+
+bool TorrentCreatorDialog::buildRelativeFileList(const Path &sourcePath, PathList *relativeFiles) const
+{
+    Q_ASSERT(relativeFiles);
+    relativeFiles->clear();
+
+    if (sourcePath.isEmpty())
+        return false;
+
+    const Path sourceRoot {QFileInfo(sourcePath.data()).absoluteFilePath()};
+    if (!Utils::Fs::isDir(sourceRoot) || isRootDirectory(sourceRoot) || m_selectedFiles.isEmpty())
+        return false;
+
+    for (const Path &filePath : m_selectedFiles)
+    {
+        if (!filePath.hasAncestor(sourceRoot))
+            return false;
+
+        relativeFiles->append(sourceRoot.relativePathOf(filePath));
+    }
+    return true;
 }
 
 int TorrentCreatorDialog::getPieceSize() const
@@ -212,6 +394,12 @@ int TorrentCreatorDialog::getPaddedFileSizeLimit() const
 
 void TorrentCreatorDialog::dropEvent(QDropEvent *event)
 {
+    if (m_isCreatingTorrent)
+    {
+        event->ignore();
+        return;
+    }
+
     event->acceptProposedAction();
 
     if (event->mimeData()->hasUrls())
@@ -228,31 +416,56 @@ void TorrentCreatorDialog::dropEvent(QDropEvent *event)
 
 void TorrentCreatorDialog::dragEnterEvent(QDragEnterEvent *event)
 {
-    if (event->mimeData()->hasFormat(u"text/plain"_s) || event->mimeData()->hasFormat(u"text/uri-list"_s))
+    if (!m_isCreatingTorrent
+            && (event->mimeData()->hasFormat(u"text/plain"_s) || event->mimeData()->hasFormat(u"text/uri-list"_s)))
         event->acceptProposedAction();
+    else
+        event->ignore();
 }
 
 void TorrentCreatorDialog::onCalculatePiecesButtonClicked()
 {
+    std::optional<PathList> sourceFiles;
+    Path calculationPath {m_ui->textInputPath->selectedPath()};
+    if (m_isExplicitSelection)
+    {
+        PathList relativeFiles;
+        if (!buildRelativeFileList(calculationPath, &relativeFiles))
+        {
+            QMessageBox::information(this, tr("Calculate number of pieces")
+                , m_selectedFiles.isEmpty()
+                    ? tr("Select at least one file.")
+                    : tr("The selected folder or one or more selected files are no longer available. Remove stale selections or select the files again."));
+            return;
+        }
+        calculationPath = Path(QFileInfo(calculationPath.data()).absoluteFilePath());
+        sourceFiles = std::move(relativeFiles);
+    }
+
     m_ui->buttonCalcTotalPieces->setEnabled(false);
     m_ui->labelTotalPieces->setText(tr("Calculating..."));
+    m_isPieceCalculationRunning = true;
+    const int calculationGeneration = m_pieceCalculationGeneration;
 
 #ifdef QBT_USES_LIBTORRENT2
-    PieceCalculationThread::CalcFunc calc = [path = m_ui->textInputPath->selectedPath()
+    PieceCalculationThread::CalcFunc calc = [path = calculationPath
         , pieceSize = getPieceSize()
-        , ignoreDotfiles = m_ui->checkIgnoreDotfiles->isChecked()
-        , torrentFormat = getTorrentFormat()]() -> int
+        , ignoreDotfiles = (m_isExplicitSelection ? false : m_ui->checkIgnoreDotfiles->isChecked())
+        , torrentFormat = getTorrentFormat()
+        , sourceFiles]() -> int
         {
-            return BitTorrent::TorrentCreator::calculateTotalPieces(path, pieceSize, ignoreDotfiles, torrentFormat);
+            return BitTorrent::TorrentCreator::calculateTotalPieces(path, pieceSize, ignoreDotfiles, torrentFormat, sourceFiles);
         };
 #else
-    PieceCalculationThread::CalcFunc calc = [path = m_ui->textInputPath->selectedPath()
+    PieceCalculationThread::CalcFunc calc = [path = calculationPath
         , pieceSize = getPieceSize()
-        , ignoreDotfiles = m_ui->checkIgnoreDotfiles->isChecked()
+        , ignoreDotfiles = (m_isExplicitSelection ? false : m_ui->checkIgnoreDotfiles->isChecked())
         , isAlignmentOptimized = m_ui->checkOptimizeAlignment->isChecked()
-        , paddedFileSizeLimit = getPaddedFileSizeLimit()]() -> int
+        , paddedFileSizeLimit = getPaddedFileSizeLimit()
+        , sourceFiles]() -> int
         {
-            return BitTorrent::TorrentCreator::calculateTotalPieces(path, pieceSize, ignoreDotfiles, isAlignmentOptimized, paddedFileSizeLimit);
+            return BitTorrent::TorrentCreator::calculateTotalPieces(path, pieceSize, ignoreDotfiles
+                , isAlignmentOptimized, paddedFileSizeLimit, sourceFiles);
         };
 #endif
 
@@ -261,10 +474,18 @@ void TorrentCreatorDialog::onCalculatePiecesButtonClicked()
     auto *thread = new PieceCalculationThread(std::move(calc), nullptr);
     thread->setObjectName("PieceCalculationThread thread");
     connect(thread, &PieceCalculationThread::finished, thread, &QObject::deleteLater);
-    connect(thread, &PieceCalculationThread::resultReady, this, [this](const int pieces)
+    connect(thread, &PieceCalculationThread::resultReady, this
+        , [this, calculationGeneration, isExplicitSelection = sourceFiles.has_value()](const int pieces)
     {
-        m_ui->labelTotalPieces->setText(QString::number(pieces));
-        m_ui->buttonCalcTotalPieces->setEnabled(true);
+        m_isPieceCalculationRunning = false;
+        if (calculationGeneration == m_pieceCalculationGeneration)
+        {
+            if (isExplicitSelection && (pieces == 0))
+                m_ui->labelTotalPieces->setText(tr("Unable to calculate; check selected files"));
+            else
+                m_ui->labelTotalPieces->setText(QString::number(pieces));
+        }
+        m_ui->buttonCalcTotalPieces->setEnabled(!m_isCreatingTorrent);
     });
     thread->start();
 }
@@ -272,12 +493,29 @@ void TorrentCreatorDialog::onCalculatePiecesButtonClicked()
 // Main function that create a .torrent file
 void TorrentCreatorDialog::onCreateButtonClicked()
 {
+    Path inputPath {m_ui->textInputPath->selectedPath()};
+    PathList relativeFiles;
+    if (m_isExplicitSelection)
+    {
+        if (!buildRelativeFileList(inputPath, &relativeFiles))
+        {
+            QMessageBox::information(this, tr("Torrent creation failed")
+                , m_selectedFiles.isEmpty()
+                    ? tr("Select at least one file.")
+                    : tr("The selected folder or one or more selected files are no longer available. Remove stale selections or select the files again."));
+            return;
+        }
+        inputPath = Path(QFileInfo(inputPath.data()).absoluteFilePath());
+    }
+    else
+    {
 #ifdef Q_OS_WIN
-    // Resolve the path in case it contains a shortcut (otherwise, the following usages will consider it invalid)
-    const Path inputPath = Utils::Fs::toCanonicalPath(m_ui->textInputPath->selectedPath());
+        // Resolve the path in case it contains a shortcut (otherwise, the following usages will consider it invalid)
+        inputPath = Utils::Fs::toCanonicalPath(inputPath);
 #else
-    const Path inputPath = m_ui->textInputPath->selectedPath();
+        inputPath = m_ui->textInputPath->selectedPath();
 #endif
+    }
 
     // test if readable
     if (!Utils::Fs::isReadable(inputPath))
@@ -301,6 +539,7 @@ void TorrentCreatorDialog::onCreateButtonClicked()
     m_storeLastSavePath = destPath.parentPath();
 
     // Disable dialog & set busy cursor
+    m_isCreatingTorrent = true;
     setInteractionEnabled(false);
     setCursor(QCursor(Qt::WaitCursor));
 
@@ -308,7 +547,7 @@ void TorrentCreatorDialog::onCreateButtonClicked()
         .replace(QRegularExpression(u"\n\n[\n]+"_s), u"\n\n"_s).split(u'\n');
     const BitTorrent::TorrentCreatorParams params
     {
-        .ignoreDotfiles = m_ui->checkIgnoreDotfiles->isChecked(),
+        .ignoreDotfiles = (m_isExplicitSelection ? false : m_ui->checkIgnoreDotfiles->isChecked()),
         .isPrivate = m_ui->checkPrivate->isChecked(),
 #ifdef QBT_USES_LIBTORRENT2
         .torrentFormat = getTorrentFormat(),
@@ -323,7 +562,8 @@ void TorrentCreatorDialog::onCreateButtonClicked()
         .comment = m_ui->txtComment->toPlainText(),
         .source = m_ui->lineEditSource->text(),
         .trackers = trackers,
-        .urlSeeds = m_ui->URLSeedsList->toPlainText().split(u'\n', Qt::SkipEmptyParts)
+        .urlSeeds = m_ui->URLSeedsList->toPlainText().split(u'\n', Qt::SkipEmptyParts),
+        .sourceFiles = (m_isExplicitSelection ? std::optional<PathList> {relativeFiles} : std::nullopt)
     };
 
     auto *torrentCreator = new BitTorrent::TorrentCreator(params);
@@ -340,6 +580,7 @@ void TorrentCreatorDialog::handleCreationFailure(const QString &msg)
 {
     // Remove busy cursor
     setCursor(QCursor(Qt::ArrowCursor));
+    m_isCreatingTorrent = false;
     QMessageBox::information(this, tr("Torrent creation failed"), msg);
     setInteractionEnabled(true);
 }
@@ -347,6 +588,7 @@ void TorrentCreatorDialog::handleCreationFailure(const QString &msg)
 void TorrentCreatorDialog::handleCreationSuccess(const BitTorrent::TorrentCreatorResult &result)
 {
     setCursor(QCursor(Qt::ArrowCursor));
+    m_isCreatingTorrent = false;
     setInteractionEnabled(true);
 
     QMessageBox::information(this, tr("Torrent creator")
@@ -395,13 +637,15 @@ void TorrentCreatorDialog::setInteractionEnabled(const bool enabled) const
     m_ui->textInputPath->setEnabled(enabled);
     m_ui->addFileButton->setEnabled(enabled);
     m_ui->addFolderButton->setEnabled(enabled);
+    m_ui->addSelectedFilesButton->setEnabled(enabled);
+    m_ui->explicitSelectionWidget->setEnabled(enabled);
     m_ui->trackersList->setEnabled(enabled);
     m_ui->URLSeedsList->setEnabled(enabled);
     m_ui->txtComment->setEnabled(enabled);
     m_ui->lineEditSource->setEnabled(enabled);
     m_ui->comboPieceSize->setEnabled(enabled);
-    m_ui->buttonCalcTotalPieces->setEnabled(enabled);
-    m_ui->checkIgnoreDotfiles->setEnabled(enabled);
+    m_ui->buttonCalcTotalPieces->setEnabled(enabled && !m_isPieceCalculationRunning);
+    m_ui->checkIgnoreDotfiles->setEnabled(enabled && !m_isExplicitSelection);
     m_ui->checkPrivate->setEnabled(enabled);
     m_ui->checkStartSeeding->setEnabled(enabled);
     m_ui->buttonBox->button(QDialogButtonBox::Ok)->setEnabled(enabled);

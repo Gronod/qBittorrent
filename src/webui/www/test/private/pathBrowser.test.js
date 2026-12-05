@@ -26,7 +26,7 @@
  * exception statement from your version.
  */
 
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 
 import "../../private/scripts/pathBrowser.js";
 
@@ -71,4 +71,93 @@ test("Test buildPath()", () => {
     expect(buildPath(parsePath("C:\\Users\\Downloads"))).toBe("C:\\Users\\Downloads");
     expect(buildPath(parsePath("C:\\Users\\Downloads"), 0)).toBe("C:\\");
     expect(buildPath(parsePath("\\\\server\\share\\movies"))).toBe("\\\\server\\share\\movies");
+});
+
+test("Test relativePath() with POSIX paths", () => {
+    const { parsePath, isSameOrDescendant, relativePath } = window.qBittorrent.PathBrowser;
+    const root = parsePath("/data/album");
+
+    expect(isSameOrDescendant(parsePath("/data/album"), root)).toBe(true);
+    expect(isSameOrDescendant(parsePath("/data/album/disc2/track.flac"), root)).toBe(true);
+    expect(isSameOrDescendant(parsePath("/data/album2/track.flac"), root)).toBe(false);
+    expect(isSameOrDescendant(parsePath("/data/ALBUM/track.flac"), root)).toBe(false);
+    expect(isSameOrDescendant(parsePath("/data"), root)).toBe(false);
+    expect(isSameOrDescendant(parsePath("C:/data/album"), root)).toBe(false);
+
+    expect(relativePath(parsePath("/data/album"), root)).toBe("");
+    expect(relativePath(parsePath("/data/album/track 1.flac"), root)).toBe("track 1.flac");
+    expect(relativePath(parsePath("/data/album/disc2/track 2.flac"), root)).toBe("disc2/track 2.flac");
+    expect(relativePath(parsePath("/data/album2/track.flac"), root)).toBeNull();
+    expect(relativePath(parsePath("/etc/passwd"), root)).toBeNull();
+});
+
+test("Test relativePath() with Windows paths", () => {
+    const { parsePath, isSameOrDescendant, relativePath } = window.qBittorrent.PathBrowser;
+    const root = parsePath("c:/Users/Shared/Album");
+
+    expect(isSameOrDescendant(parsePath("C:\\users\\shared\\album\\Disc2\\track.flac"), root)).toBe(true);
+    expect(relativePath(parsePath("C:\\users\\shared\\album\\Disc2\\track.flac"), root)).toBe("Disc2/track.flac");
+    expect(relativePath(parsePath("D:\\Users\\Shared\\Album\\track.flac"), root)).toBeNull();
+    expect(relativePath(parsePath("C:\\Users\\Shared\\Album2\\track.flac"), root)).toBeNull();
+
+    expect(relativePath(parsePath("\\\\SERVER\\share\\nested\\file.txt"), parsePath("\\\\server\\share"))).toBe("nested/file.txt");
+    expect(relativePath(parsePath("\\\\SERVER\\SHARE\\rootfolder\\Nested\\file.txt"), parsePath("\\\\server\\share\\RootFolder"))).toBe("Nested/file.txt");
+});
+
+test("Test filesystem root detection for POSIX, drive, and UNC paths", () => {
+    const { parsePath, isFilesystemRoot } = window.qBittorrent.PathBrowser;
+
+    expect(isFilesystemRoot(parsePath("/"))).toBe(true);
+    expect(isFilesystemRoot(parsePath("C:"))).toBe(true);
+    expect(isFilesystemRoot(parsePath("C:\\"))).toBe(true);
+    expect(isFilesystemRoot(parsePath("C:/"))).toBe(true);
+    expect(isFilesystemRoot(parsePath("\\\\server\\share"))).toBe(true);
+    expect(isFilesystemRoot(parsePath("\\\\server\\share\\folder"))).toBe(false);
+    expect(isFilesystemRoot(parsePath("relative/path"))).toBe(false);
+});
+
+test("Test selection confirmation requires files and a loaded path", () => {
+    const { parsePath, canConfirmSelection } = window.qBittorrent.PathBrowser;
+
+    expect(canConfirmSelection(0, null)).toBe(false);
+    expect(canConfirmSelection(1, null)).toBe(false);
+    expect(canConfirmSelection(0, parsePath("/data/album"))).toBe(false);
+    expect(canConfirmSelection(1, parsePath("/data/album"))).toBe(true);
+});
+
+test("Test serializeRelativePath()", () => {
+    const serializeRelativePath = window.qBittorrent.PathBrowser.serializeRelativePath;
+
+    expect(serializeRelativePath([])).toBe("");
+    expect(serializeRelativePath(["track 1.flac"])).toBe("track 1.flac");
+    expect(serializeRelativePath(["disc 2", "track #1 & 'quoted'.flac"])).toBe("disc 2/track #1 & 'quoted'.flac");
+    expect(serializeRelativePath([".config", " file.txt"])).toBe(".config/ file.txt");
+    expect(serializeRelativePath(["line\nbreak"])).toBe("line\nbreak");
+});
+
+test("Test fetchDirectoryContent() includeHidden query", async () => {
+    const response = {
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve([])
+    };
+    const fetchMock = vi.fn(() => Promise.resolve(response));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const fetchDirectoryContent = window.qBittorrent.PathBrowser.fetchDirectoryContent;
+    await fetchDirectoryContent("/data/album", "all", { includeHidden: true });
+    await fetchDirectoryContent("/data/album", "all");
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const hiddenUrl = fetchMock.mock.calls[0][0];
+    expect(hiddenUrl.searchParams.get("includeHidden")).toBe("true");
+    expect(hiddenUrl.searchParams.get("dirPath")).toBe("/data/album");
+    expect(hiddenUrl.searchParams.get("mode")).toBe("all");
+
+    const defaultUrl = fetchMock.mock.calls[1][0];
+    expect(defaultUrl.searchParams.has("includeHidden")).toBe(false);
+});
+
+afterEach(() => {
+    vi.unstubAllGlobals();
 });

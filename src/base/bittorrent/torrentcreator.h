@@ -31,7 +31,9 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 
+#include <QList>
 #include <QObject>
 #include <QRunnable>
 #include <QStringList>
@@ -67,6 +69,7 @@ namespace BitTorrent
         QString source;
         QStringList trackers;
         QStringList urlSeeds;
+        std::optional<PathList> sourceFiles;
     };
 
     struct TorrentCreatorResult
@@ -90,9 +93,11 @@ namespace BitTorrent
         void run() override;
 
 #ifdef QBT_USES_LIBTORRENT2
-        static int calculateTotalPieces(const Path &inputPath, int pieceSize, bool ignoreDotfiles, TorrentFormat torrentFormat);
+        static int calculateTotalPieces(const Path &inputPath, int pieceSize, bool ignoreDotfiles, TorrentFormat torrentFormat
+                , const std::optional<PathList> &sourceFiles = std::nullopt);
 #else
-        static int calculateTotalPieces(const Path &inputPath, int pieceSize, bool ignoreDotfiles, bool isAlignmentOptimized, int paddedFileSizeLimit);
+        static int calculateTotalPieces(const Path &inputPath, int pieceSize, bool ignoreDotfiles, bool isAlignmentOptimized, int paddedFileSizeLimit
+                , const std::optional<PathList> &sourceFiles = std::nullopt);
 #endif
 
     public slots:

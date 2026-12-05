@@ -64,6 +64,9 @@ private slots:
     void onCreateButtonClicked();
     void onAddFileButtonClicked();
     void onAddFolderButtonClicked();
+    void onAddSelectedFilesButtonClicked();
+    void onRemoveSelectedFilesButtonClicked();
+    void onClearSelectedFilesButtonClicked();
     void handleCreationFailure(const QString &msg);
     void handleCreationSuccess(const BitTorrent::TorrentCreatorResult &result);
 
@@ -74,6 +77,9 @@ private:
     void saveSettings();
     void loadSettings();
     void setInteractionEnabled(bool enabled) const;
+    void clearExplicitSelection();
+    void updateExplicitSelectionUi();
+    bool buildRelativeFileList(const Path &sourcePath, PathList *relativeFiles) const;
 
     int getPieceSize() const;
 #ifdef QBT_USES_LIBTORRENT2
@@ -84,6 +90,11 @@ private:
 
     Ui::TorrentCreatorDialog *m_ui = nullptr;
     QThreadPool *m_threadPool = nullptr;
+    PathList m_selectedFiles;
+    bool m_isExplicitSelection = false;
+    int m_pieceCalculationGeneration = 0;
+    bool m_isPieceCalculationRunning = false;
+    bool m_isCreatingTorrent = false;
 
     // settings
     SettingValue<QSize> m_storeDialogSize;

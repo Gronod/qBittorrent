@@ -18,8 +18,23 @@
 
     (() => {
         const { windowEl, options } = window.MUI.Windows.instances["pathBrowserPage"];
-        const { path, mode } = options.data;
-        const { parsePath, buildPath, fetchDirectoryContent, choose } = window.qBittorrent.PathBrowser;
+        const {
+            path,
+            mode,
+            multiple = false,
+            rootPath = path,
+            includeHidden = false,
+            selectedFiles: initialSelectedFiles = []
+        } = options.data;
+        const {
+            parsePath,
+            buildPath,
+            isSameOrDescendant,
+            relativePath,
+            canConfirmSelection,
+            fetchDirectoryContent,
+            choose
+        } = window.qBittorrent.PathBrowser;
 
         const upButton = document.getElementById("pathBrowserUpButton");
         const breadcrumb = document.getElementById("pathBrowserBreadcrumb");
@@ -27,6 +42,15 @@
         const status = document.getElementById("pathBrowserStatus");
         const selectButton = document.getElementById("pathBrowserSelectButton");
         const cancelButton = document.getElementById("pathBrowserCancelButton");
+
+        const boundedRootPath = (multiple === true) ? parsePath(rootPath) : null;
+        const selectedFiles = new Set();
+        if ((multiple === true) && Array.isArray(initialSelectedFiles)) {
+            for (const file of initialSelectedFiles) {
+                if ((typeof file === "string") && (file !== ""))
+                    selectedFiles.add(file);
+            }
+        }
 
         // the folder being shown, as returned by `parsePath()`
         let currentPath = null;
@@ -54,10 +78,19 @@
             status.classList.toggle("invisible", (message === ""));
         };
 
-        const createEntry = (name, type, onClick) => {
+        const updateSelectButton = () => {
+            if (multiple === true)
+                selectButton.disabled = !canConfirmSelection(selectedFiles.size, currentPath);
+        };
+
+        const createEntry = (name, type, onClick, { selected = false } = {}) => {
             const button = document.createElement("button");
             button.type = "button";
             button.className = "pathBrowserEntry";
+            if ((type === "file") && (multiple === true)) {
+                button.setAttribute("aria-pressed", selected ? "true" : "false");
+                button.classList.toggle("pathBrowserEntrySelected", selected);
+            }
             button.addEventListener("click", (event) => { onClick(event); });
 
             if (type === "dir") {
@@ -83,28 +116,69 @@
             return item;
         };
 
+        const appendBreadcrumbSeparator = (fragment) => {
+            const separator = document.createElement("span");
+            separator.className = "pathBrowserSeparator";
+            separator.textContent = currentPath.separator;
+            fragment.append(separator);
+        };
+
+        const appendBreadcrumbSegment = (fragment, text, target, isCurrent) => {
+            const segment = document.createElement("button");
+            segment.type = "button";
+            segment.className = "pathBrowserSegment";
+            segment.textContent = text;
+            if (isCurrent === true)
+                segment.setAttribute("aria-current", "location");
+            segment.addEventListener("click", (event) => { navigate(target, { byKeyboard: isKeyboardClick(event) }); });
+            fragment.append(segment);
+        };
+
         const renderBreadcrumb = () => {
             const fragment = document.createDocumentFragment();
-            for (let i = 0; i <= currentPath.names.length; ++i) {
-                if (i > 1) {
-                    const separator = document.createElement("span");
-                    separator.className = "pathBrowserSeparator";
-                    separator.textContent = currentPath.separator;
-                    fragment.append(separator);
+            if (boundedRootPath !== null) {
+                const rootTarget = { ...currentPath, names: currentPath.names.slice(0, boundedRootPath.names.length) };
+                appendBreadcrumbSegment(fragment, buildPath(boundedRootPath), rootTarget, currentPath.names.length === boundedRootPath.names.length);
+                for (let i = boundedRootPath.names.length + 1; i <= currentPath.names.length; ++i) {
+                    appendBreadcrumbSeparator(fragment);
+                    const target = { ...currentPath, names: currentPath.names.slice(0, i) };
+                    appendBreadcrumbSegment(fragment, currentPath.names[i - 1], target, i === currentPath.names.length);
                 }
+            }
+            else {
+                for (let i = 0; i <= currentPath.names.length; ++i) {
+                    if (i > 1)
+                        appendBreadcrumbSeparator(fragment);
 
-                const segment = document.createElement("button");
-                segment.type = "button";
-                segment.className = "pathBrowserSegment";
-                segment.textContent = (i === 0) ? currentPath.root : currentPath.names[i - 1];
-                if (i === currentPath.names.length)
-                    segment.setAttribute("aria-current", "location");
-                const target = { ...currentPath, names: currentPath.names.slice(0, i) };
-                segment.addEventListener("click", (event) => { navigate(target, { byKeyboard: isKeyboardClick(event) }); });
-                fragment.append(segment);
+                    const target = { ...currentPath, names: currentPath.names.slice(0, i) };
+                    appendBreadcrumbSegment(fragment, (i === 0) ? currentPath.root : currentPath.names[i - 1], target, i === currentPath.names.length);
+                }
             }
             breadcrumb.replaceChildren(fragment);
             breadcrumb.scrollLeft = breadcrumb.scrollWidth;
+        };
+
+        const isAtBoundedRoot = () => {
+            return (boundedRootPath !== null) && (currentPath !== null) && (relativePath(currentPath, boundedRootPath) === "");
+        };
+
+        const toggleFileSelection = (target, button) => {
+            if (boundedRootPath === null)
+                return;
+
+            const filePath = relativePath(target, boundedRootPath);
+            if ((filePath === null) || (filePath === ""))
+                return;
+
+            const selected = !selectedFiles.has(filePath);
+            if (selected)
+                selectedFiles.add(filePath);
+            else
+                selectedFiles.delete(filePath);
+
+            button.setAttribute("aria-pressed", selected ? "true" : "false");
+            button.classList.toggle("pathBrowserEntrySelected", selected);
+            updateSelectButton();
         };
 
         const renderEntries = (entries, focusFirstEntry) => {
@@ -116,13 +190,19 @@
             });
 
             const fragment = document.createDocumentFragment();
-            if (currentPath.names.length > 0)
+            if ((currentPath.names.length > 0) && (isAtBoundedRoot() === false))
                 fragment.append(createEntry("..", "dir", (event) => { navigate(parentPath(currentPath), { byKeyboard: isKeyboardClick(event) }); }));
 
             for (const { name, type } of entries) {
                 const target = childPath(currentPath, name);
                 if (type === "dir") {
                     fragment.append(createEntry(name, type, (event) => { navigate(target, { byKeyboard: isKeyboardClick(event) }); }));
+                }
+                else if (multiple === true) {
+                    const filePath = (boundedRootPath === null) ? null : relativePath(target, boundedRootPath);
+                    fragment.append(createEntry(name, type, (event) => {
+                        toggleFileSelection(target, event.currentTarget);
+                    }, { selected: (filePath !== null) && selectedFiles.has(filePath) }));
                 }
                 else {
                     fragment.append(createEntry(name, type, (event) => {
@@ -166,6 +246,9 @@
         // If `findExisting` is set and `target` does not exist, its closest existing parent is shown.
         // Resolves to `false` if nothing could be shown.
         const navigate = async (target, { findExisting = false, byKeyboard = false } = {}) => {
+            if ((boundedRootPath !== null) && !isSameOrDescendant(target, boundedRootPath))
+                return false;
+
             const requestId = ++lastRequestId;
             setStatus("QBT_TR_JS(Loading...)QBT_TR[CONTEXT=PathBrowser]");
 
@@ -173,7 +256,7 @@
             while (true) {
                 let result;
                 try {
-                    result = await fetchDirectoryContent(buildPath(candidate), mode);
+                    result = await fetchDirectoryContent(buildPath(candidate), mode, { includeHidden: includeHidden === true });
                 }
                 catch {
                     result = { status: 0, entries: null };
@@ -185,8 +268,11 @@
 
                 if (result.entries !== null) {
                     currentPath = candidate;
-                    upButton.disabled = (currentPath.names.length === 0);
-                    selectButton.disabled = false;
+                    upButton.disabled = isAtBoundedRoot() || (currentPath.names.length === 0);
+                    if (multiple === true)
+                        updateSelectButton();
+                    else
+                        selectButton.disabled = false;
                     renderBreadcrumb();
                     renderEntries(result.entries, byKeyboard);
                     return true;
@@ -203,10 +289,20 @@
         };
 
         upButton.addEventListener("click", (event) => {
-            if (currentPath !== null)
+            if ((currentPath !== null) && (isAtBoundedRoot() === false))
                 navigate(parentPath(currentPath), { byKeyboard: isKeyboardClick(event) });
         });
         selectButton.addEventListener("click", (event) => {
+            if (multiple === true) {
+                if (!canConfirmSelection(selectedFiles.size, currentPath))
+                    return;
+
+                const collator = window.qBittorrent.Misc.naturalSortCollator;
+                choose([...selectedFiles].sort((left, right) => collator.compare(left, right)));
+                close();
+                return;
+            }
+
             if (currentPath === null)
                 return;
             choose(buildPath(currentPath));
@@ -226,8 +322,22 @@
             }
         });
 
-        // The field's drive or share may be unavailable, so the default save path and `/` are tried next.
+        if (multiple === true)
+            selectButton.value = "QBT_TR_JS(Select files)QBT_TR[CONTEXT=PathBrowser]";
+        updateSelectButton();
+
         const openStartPath = async () => {
+            if (multiple === true) {
+                if (boundedRootPath === null) {
+                    setStatus("QBT_TR_JS(Invalid folder path.)QBT_TR[CONTEXT=PathBrowser]");
+                    return;
+                }
+
+                await navigate(boundedRootPath);
+                return;
+            }
+
+            // The field's drive or share may be unavailable, so the default save path and `/` are tried next.
             const defaultSavePath = window.qBittorrent.Cache.preferences.get().save_path ?? "";
             for (const startPath of [path, defaultSavePath, "/"]) {
                 const parsedPath = parsePath(startPath);

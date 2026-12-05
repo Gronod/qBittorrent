@@ -2,6 +2,12 @@
 
 ## 2.17.0
 
+* `torrentcreator/addTask` accepts an optional `sourceFiles` JSON array of relative paths separated with `/` beneath the existing non-root `sourcePath`; when supplied, it is authoritative and explicitly selected dotfiles are included
+* Invalid `sourceFiles` JSON or lexically invalid paths are rejected with `BadParams`, while filesystem problems are reported as asynchronous task failures
+* Explicit creation fails if libtorrent changes a selected path when loading the generated torrent, preventing incorrect seeding
+* `torrentcreator/status` echoes `sourceFiles` for tasks that use explicit file selection
+* `app/getDirectoryContent` accepts an optional `includeHidden` boolean parameter, which defaults to `false`
+
 * [#24955](https://github.com/qbittorrent/qBittorrent/pull/24955)
   * `search/results` endpoint includes `engineFullName` (string) data as the display name of the engine
 * [#25093](https://github.com/qbittorrent/qBittorrent/pull/25093)

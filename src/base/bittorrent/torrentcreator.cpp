@@ -32,10 +32,15 @@
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <string_view>
+#include <vector>
 
+#include <libtorrent/bencode.hpp>
 #include <libtorrent/create_torrent.hpp>
 #include <libtorrent/file_storage.hpp>
+#include <libtorrent/load_torrent.hpp>
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/version.hpp>
 #ifdef QBT_USES_LIBTORRENT2
@@ -43,16 +48,21 @@
 #endif
 
 #include <QtSystemDetection>
+#include <QByteArray>
+#include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
 #include <QHash>
+#include <QStringView>
 
+#include "base/3rdparty/expected.hpp"
 #include "base/exceptions.h"
 #include "base/global.h"
 #include "base/utils/compare.h"
 #include "base/utils/io.h"
 #include "base/version.h"
 #include "lttypecast.h"
+#include "torrentinfo.h"
 
 namespace
 {
@@ -71,6 +81,282 @@ namespace
     bool noopFilter(std::string_view)
     {
         return true;
+    }
+
+    struct TorrentFileEntry
+    {
+        QString fileName;
+        qint64 fileSize;
+    };
+
+    using TorrentFileEntries = QList<TorrentFileEntry>;
+
+#if LIBTORRENT_VERSION_NUM >= 20100
+    using TorrentFileList = std::vector<lt::create_file_entry>;
+#else
+    using TorrentFileList = lt::file_storage;
+#endif
+
+    class TorrentFileEntryLessThan final
+    {
+    public:
+        bool operator()(const TorrentFileEntry &left, const TorrentFileEntry &right) const
+        {
+            if (m_naturalLessThan(left.fileName, right.fileName))
+                return true;
+            if (m_naturalLessThan(right.fileName, left.fileName))
+                return false;
+
+            // natural comparisons can be case-insensitively equal, so use a deterministic tie-break
+            return (left.fileName < right.fileName);
+        }
+
+    private:
+        Utils::Compare::NaturalLessThan<Qt::CaseInsensitive> m_naturalLessThan {};
+    };
+
+    void addTorrentFiles(TorrentFileList &files, const TorrentFileEntries &entries)
+    {
+#if LIBTORRENT_VERSION_NUM >= 20100
+        files.reserve(files.size() + static_cast<std::size_t>(entries.size()));
+#endif
+
+        for (const TorrentFileEntry &entry : entries)
+        {
+#if LIBTORRENT_VERSION_NUM >= 20100
+            files.emplace_back(entry.fileName.toStdString(), entry.fileSize);
+#else
+            files.add_file(entry.fileName.toStdString(), entry.fileSize);
+#endif
+        }
+    }
+
+    bool isValidExplicitPath(const Path &path)
+    {
+        QString pathString = path.data();
+        if (pathString.contains(u'\0'))
+            return false;
+
+#ifndef Q_OS_WIN
+        // Path::isValid() rejects control characters even though they are legal in POSIX filenames.
+        for (QChar &c : pathString)
+        {
+            if ((c.unicode() < 32) || (c.unicode() == 127))
+                c = u'_';
+        }
+#endif
+        return Path(pathString).isValid();
+    }
+
+    bool isExplicitSourceRoot(const Path &path)
+    {
+        if (QDir(path.data()).isRoot())
+            return true;
+
+#ifdef Q_OS_WIN
+        // QDir::isRoot() recognizes UNC servers, but not UNC share roots.
+        const QString pathString = path.data();
+        if (pathString.startsWith(u"//"))
+        {
+            const qsizetype shareSeparator = pathString.indexOf(u'/', 2);
+            return (shareSeparator != -1) && (pathString.indexOf(u'/', shareSeparator + 1) == -1);
+        }
+#endif
+        return false;
+    }
+
+    nonstd::expected<TorrentFileEntries, QString> resolveExplicitFiles(const Path &sourcePath, const PathList &sourceFiles
+            , const std::function<void()> &checkInterruption = {})
+    {
+        if (sourceFiles.isEmpty())
+            return nonstd::unexpected(BitTorrent::TorrentCreator::tr("The file selection is empty"));
+
+        const QFileInfo sourceDirInfo {sourcePath.data()};
+        if (!isValidExplicitPath(sourcePath) || !sourceDirInfo.exists() || !sourceDirInfo.isDir())
+            return nonstd::unexpected(BitTorrent::TorrentCreator::tr("The source path is not an existing directory"));
+
+        const Path absoluteSourcePath {sourceDirInfo.absoluteFilePath()};
+        if (isExplicitSourceRoot(absoluteSourcePath) || absoluteSourcePath.parentPath().isEmpty())
+        {
+            return nonstd::unexpected(BitTorrent::TorrentCreator::tr(
+                "The source directory must have a parent directory and must not be a filesystem root"));
+        }
+
+        PathList normalizedPaths;
+        normalizedPaths.reserve(sourceFiles.size());
+        for (const Path &sourceFile : sourceFiles)
+        {
+            if (checkInterruption)
+                checkInterruption();
+
+            const Path normalizedPath {sourceFile.data()};
+            if (!isValidExplicitPath(normalizedPath) || !normalizedPath.isRelative())
+            {
+                return nonstd::unexpected(BitTorrent::TorrentCreator::tr("Invalid selected file path: %1")
+                    .arg(sourceFile.data()));
+            }
+
+            const QString pathString = normalizedPath.data();
+            const auto components = QStringView(pathString).split(u'/');
+            const bool hasDotComponent = std::ranges::any_of(components, [](const QStringView component)
+            {
+                return (component == u".") || (component == u"..");
+            });
+            if (hasDotComponent)
+            {
+                return nonstd::unexpected(BitTorrent::TorrentCreator::tr("Selected file path escapes the source directory: %1")
+                    .arg(sourceFile.data()));
+            }
+
+            normalizedPaths.append(normalizedPath);
+        }
+
+        std::ranges::sort(normalizedPaths, [](const Path &left, const Path &right)
+        {
+            const int compareResult = left.data().compare(right.data(), Path::CASE_SENSITIVITY);
+            if (compareResult != 0)
+                return (compareResult < 0);
+
+            return (left.data() < right.data());
+        });
+
+        const auto duplicateIter = std::ranges::adjacent_find(normalizedPaths, [](const Path &left, const Path &right)
+        {
+            return (left == right);
+        });
+        if (duplicateIter != normalizedPaths.end())
+        {
+            return nonstd::unexpected(BitTorrent::TorrentCreator::tr("Duplicate selected file path: %1")
+                .arg(duplicateIter->data()));
+        }
+
+        TorrentFileEntries entries;
+        entries.reserve(normalizedPaths.size());
+        const Path rootFolder {absoluteSourcePath.filename()};
+        for (const Path &relativePath : asConst(normalizedPaths))
+        {
+            if (checkInterruption)
+                checkInterruption();
+
+            const Path absolutePath = absoluteSourcePath / relativePath;
+            const QFileInfo fileInfo {absolutePath.data()};
+            if (!fileInfo.exists())
+            {
+                return nonstd::unexpected(BitTorrent::TorrentCreator::tr("Selected file does not exist: %1")
+                    .arg(relativePath.data()));
+            }
+
+#ifdef Q_OS_WIN
+            // libtorrent couldn't handle .lnk files on Windows
+            if (fileInfo.isShortcut())
+            {
+                return nonstd::unexpected(BitTorrent::TorrentCreator::tr("Windows shortcuts are not supported: %1")
+                    .arg(relativePath.data()));
+            }
+#endif
+
+            if (!fileInfo.isFile())
+            {
+                return nonstd::unexpected(BitTorrent::TorrentCreator::tr("Selected path is not a regular file: %1")
+                    .arg(relativePath.data()));
+            }
+
+            if (!fileInfo.isReadable())
+            {
+                return nonstd::unexpected(BitTorrent::TorrentCreator::tr("Selected file is not readable: %1")
+                    .arg(relativePath.data()));
+            }
+
+            qint64 fileSize = fileInfo.size();
+#ifdef Q_OS_WIN
+            // file symbolic link
+            // QFileInfo::size() failed to return the target file size
+            // and we need to redirect it manually
+            if (fileInfo.isSymbolicLink())
+                fileSize = QFileInfo(fileInfo.symLinkTarget()).size();
+#endif
+
+            const Path torrentFilePath = rootFolder / relativePath;
+            entries.append({.fileName = torrentFilePath.data(), .fileSize = fileSize});
+        }
+
+        if (std::ranges::none_of(entries, [](const TorrentFileEntry &entry) { return (entry.fileSize > 0); }))
+            return nonstd::unexpected(BitTorrent::TorrentCreator::tr("The selected files are all empty"));
+
+        std::ranges::sort(entries, TorrentFileEntryLessThan {});
+        return entries;
+    }
+
+    void checkExplicitTorrentLayout(TorrentFileEntries expectedFiles, const QByteArray &torrentData, const int pieceCount)
+    {
+        lt::load_torrent_limits limits;
+        // This is generated locally; size the parsing limits for it rather than applying user import limits.
+        const int bufferSize = static_cast<int>(std::min<qsizetype>(torrentData.size(), std::numeric_limits<int>::max()));
+        limits.max_buffer_size = std::max(limits.max_buffer_size, bufferSize);
+        limits.max_decode_tokens = std::max(limits.max_decode_tokens
+            , bufferSize);
+        limits.max_pieces = std::max(limits.max_pieces, pieceCount);
+        qsizetype maxPathDepth = 0;
+        for (const TorrentFileEntry &file : asConst(expectedFiles))
+            maxPathDepth = std::max(maxPathDepth, file.fileName.count(u'/') + 1);
+        const int requiredDepth = static_cast<int>(std::min<qsizetype>(maxPathDepth, std::numeric_limits<int>::max() - 16)) + 16;
+        limits.max_decode_depth = std::max(limits.max_decode_depth, requiredDepth);
+#if LIBTORRENT_VERSION_NUM >= 20100
+        limits.max_directory_depth = std::max(limits.max_directory_depth, requiredDepth);
+#endif
+        const lt::add_torrent_params loaded = lt::load_torrent_buffer(
+            lt::span<const char>(torrentData.data(), torrentData.size()), limits);
+        if (!loaded.ti)
+            throw RuntimeError(BitTorrent::TorrentCreator::tr("Failed to load the generated torrent"));
+
+        const BitTorrent::TorrentInfo torrentInfo {*loaded.ti};
+        if (torrentInfo.filesCount() != expectedFiles.size())
+        {
+            throw RuntimeError(BitTorrent::TorrentCreator::tr("The generated torrent has %1 files, but %2 were selected")
+                .arg(torrentInfo.filesCount()).arg(expectedFiles.size()));
+        }
+
+        TorrentFileEntries loadedFiles;
+        loadedFiles.reserve(torrentInfo.filesCount());
+        const auto nativeIndexes = torrentInfo.nativeIndexes();
+        for (int i = 0; i < torrentInfo.filesCount(); ++i)
+        {
+            const lt::file_index_t nativeIndex = nativeIndexes[i];
+            const Path originalPath = torrentInfo.filePath(i);
+#if LIBTORRENT_VERSION_NUM >= 20100
+            const auto renamedFile = loaded.renamed_files.find(nativeIndex);
+            const Path actualPath = (renamedFile == loaded.renamed_files.end())
+                ? originalPath : Path(renamedFile->second);
+#else
+            const Path actualPath {loaded.ti->files().file_path(nativeIndex)};
+#endif
+            if (actualPath.data() != originalPath.data())
+            {
+                throw RuntimeError(BitTorrent::TorrentCreator::tr(
+                    "Selected file path changes when the torrent is loaded: %1").arg(originalPath.data()));
+            }
+
+            loadedFiles.append({.fileName = originalPath.data(), .fileSize = torrentInfo.fileSize(i)});
+        }
+
+        const auto lessThan = [](const TorrentFileEntry &left, const TorrentFileEntry &right)
+        {
+            if (left.fileName != right.fileName)
+                return (left.fileName < right.fileName);
+            return (left.fileSize < right.fileSize);
+        };
+        std::ranges::sort(expectedFiles, lessThan);
+        std::ranges::sort(loadedFiles, lessThan);
+
+        for (qsizetype i = 0; i < expectedFiles.size(); ++i)
+        {
+            if ((expectedFiles[i].fileName != loadedFiles[i].fileName)
+                    || (expectedFiles[i].fileSize != loadedFiles[i].fileSize))
+            {
+                throw RuntimeError(BitTorrent::TorrentCreator::tr(
+                    "Selected file path or size changes when the torrent is loaded: %1").arg(expectedFiles[i].fileName));
+            }
+        }
     }
 
 #ifdef QBT_USES_LIBTORRENT2
@@ -96,6 +382,8 @@ TorrentCreator::TorrentCreator(const TorrentCreatorParams &params, QObject *pare
     : QObject(parent)
     , m_params {params}
 {
+    if (m_params.sourceFiles)
+        m_params.ignoreDotfiles = false;
 }
 
 void TorrentCreator::sendProgressSignal(const int currentPieceIdx, const int totalPieces)
@@ -128,16 +416,26 @@ void TorrentCreator::run()
 
     try
     {
-        const Path parentPath = m_params.sourcePath.parentPath();
+        const Path sourcePath = (m_params.sourceFiles && isValidExplicitPath(m_params.sourcePath))
+            ? Path(QFileInfo(m_params.sourcePath.data()).absoluteFilePath())
+            : m_params.sourcePath;
+        const Path parentPath = sourcePath.parentPath();
         const Utils::Compare::NaturalLessThan<Qt::CaseInsensitive> naturalLessThan {};
 
         // Adding files to the torrent
-#if LIBTORRENT_VERSION_NUM >= 20100
-        std::vector<lt::create_file_entry> files;
-#else
-        lt::file_storage files;
-#endif
-        if (QFileInfo(m_params.sourcePath.data()).isFile())
+        TorrentFileList files;
+        TorrentFileEntries explicitFiles;
+        if (m_params.sourceFiles)
+        {
+            const nonstd::expected<TorrentFileEntries, QString> resolvedFiles =
+                resolveExplicitFiles(sourcePath, *m_params.sourceFiles, [this] { checkInterruptionRequested(); });
+            if (!resolvedFiles)
+                throw RuntimeError(resolvedFiles.error());
+
+            explicitFiles = resolvedFiles.value();
+            addTorrentFiles(files, explicitFiles);
+        }
+        else if (QFileInfo(m_params.sourcePath.data()).isFile())
         {
             const auto &filter = m_params.ignoreDotfiles ? fileFilter : noopFilter;
 #if LIBTORRENT_VERSION_NUM >= 20100
@@ -292,12 +590,22 @@ void TorrentCreator::run()
 
         checkInterruptionRequested();
 
-        const auto result = std::invoke([torrentFilePath = m_params.torrentFilePath, entry]() -> nonstd::expected<Path, QString>
+        QByteArray torrentData;
+        if (m_params.sourceFiles)
+        {
+            lt::bencode(std::back_inserter(torrentData), entry);
+            checkExplicitTorrentLayout(explicitFiles, torrentData, newTorrent.num_pieces());
+            checkInterruptionRequested();
+        }
+
+        const auto result = std::invoke([torrentFilePath = m_params.torrentFilePath, entry
+                , torrentData, isExplicit = m_params.sourceFiles.has_value()]() -> nonstd::expected<Path, QString>
         {
             if (!torrentFilePath.isValid())
-                return Utils::IO::saveToTempFile(entry);
+                return (isExplicit ? Utils::IO::saveToTempFile(torrentData) : Utils::IO::saveToTempFile(entry));
 
-            const nonstd::expected<void, QString> result = Utils::IO::saveToFile(torrentFilePath, entry);
+            const nonstd::expected<void, QString> result = (isExplicit
+                ? Utils::IO::saveToFile(torrentFilePath, torrentData) : Utils::IO::saveToFile(torrentFilePath, entry));
             if (!result)
                 return nonstd::unexpected(result.error());
 
@@ -336,22 +644,39 @@ const TorrentCreatorParams &TorrentCreator::params() const
 }
 
 #ifdef QBT_USES_LIBTORRENT2
-int TorrentCreator::calculateTotalPieces(const Path &inputPath, const int pieceSize, const bool ignoreDotfiles, const TorrentFormat torrentFormat)
+int TorrentCreator::calculateTotalPieces(const Path &inputPath, const int pieceSize, const bool ignoreDotfiles, const TorrentFormat torrentFormat
+        , const std::optional<PathList> &sourceFiles)
 #else
-int TorrentCreator::calculateTotalPieces(const Path &inputPath, const int pieceSize, const bool ignoreDotfiles, const bool isAlignmentOptimized, const int paddedFileSizeLimit)
+int TorrentCreator::calculateTotalPieces(const Path &inputPath, const int pieceSize, const bool ignoreDotfiles, const bool isAlignmentOptimized, const int paddedFileSizeLimit
+        , const std::optional<PathList> &sourceFiles)
 #endif
 {
     if (inputPath.isEmpty())
         return 0;
 
-    const auto &filter = ignoreDotfiles ? fileFilter : noopFilter;
+    TorrentFileList files;
+    if (sourceFiles)
+    {
+        const nonstd::expected<TorrentFileEntries, QString> resolvedFiles = resolveExplicitFiles(inputPath, *sourceFiles);
+        if (!resolvedFiles)
+            return 0;
+
+        addTorrentFiles(files, resolvedFiles.value());
+    }
+    else
+    {
+        const auto &filter = ignoreDotfiles ? fileFilter : noopFilter;
 #if LIBTORRENT_VERSION_NUM >= 20100
-    const std::vector<lt::create_file_entry> files = lt::list_files(inputPath.toString().toStdString(), filter);
+        files = lt::list_files(inputPath.toString().toStdString(), filter);
+#else
+        lt::add_files(files, inputPath.toString().toStdString(), filter);
+#endif
+    }
+
+#if LIBTORRENT_VERSION_NUM >= 20100
     if (files.empty())
         return 0;
 #else
-    lt::file_storage files;
-    lt::add_files(files, inputPath.toString().toStdString(), filter);
     if (files.num_files() == 0)
         return 0;
 #endif

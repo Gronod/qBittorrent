@@ -29,8 +29,13 @@
 
 #include "torrentcreatorcontroller.h"
 
+#include <QDir>
+#include <QCoreApplication>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonParseError>
+#include <QSet>
 #include <QStringList>
 #include <QUrl>
 
@@ -55,6 +60,7 @@ const QString KEY_PRIVATE = u"private"_s;
 const QString KEY_PROGRESS = u"progress"_s;
 const QString KEY_SOURCE = u"source"_s;
 const QString KEY_SOURCE_PATH = u"sourcePath"_s;
+const QString KEY_SOURCE_FILES = u"sourceFiles"_s;
 const QString KEY_STATUS = u"status"_s;
 const QString KEY_TASK_ID = u"taskID"_s;
 const QString KEY_TIME_ADDED = u"timeAdded"_s;
@@ -104,6 +110,55 @@ namespace
         return urls;
     }
 
+    std::optional<PathList> parseSourceFiles(const bool present, const QString &json)
+    {
+        if (!present)
+            return std::nullopt;
+
+        QJsonParseError error;
+        const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &error);
+        if ((error.error != QJsonParseError::NoError) || !document.isArray() || document.array().isEmpty())
+            throw APIError(APIErrorType::BadParams, QCoreApplication::translate("TorrentCreatorController", "Invalid sourceFiles"));
+
+        PathList paths;
+        QSet<QString> uniquePaths;
+        for (const QJsonValue &value : document.array())
+        {
+            if (!value.isString())
+                throw APIError(APIErrorType::BadParams, QCoreApplication::translate("TorrentCreatorController", "Invalid sourceFiles"));
+
+            const QString rawPath = value.toString();
+            if (rawPath.isEmpty() || rawPath.contains(u'\\') || rawPath.contains(u'\0'))
+                throw APIError(APIErrorType::BadParams, QCoreApplication::translate("TorrentCreatorController", "Invalid sourceFiles"));
+
+            const Path path {rawPath};
+            const QString normalizedPath = path.data();
+            QString validityPath = normalizedPath;
+#ifndef Q_OS_WIN
+            for (QChar &c : validityPath)
+            {
+                if ((c.unicode() < 32) || (c.unicode() == 127))
+                    c = u'_';
+            }
+#endif
+            if (!Path(validityPath).isValid() || !path.isRelative() || (normalizedPath == u"."_s)
+                    || normalizedPath.startsWith(u"../"_s) || (normalizedPath == u".."_s))
+                throw APIError(APIErrorType::BadParams, QCoreApplication::translate("TorrentCreatorController", "Invalid sourceFiles"));
+
+            const QString duplicateKey =
+#ifdef Q_OS_WIN
+                normalizedPath.toCaseFolded();
+#else
+                normalizedPath;
+#endif
+            if (uniquePaths.contains(duplicateKey))
+                throw APIError(APIErrorType::BadParams, QCoreApplication::translate("TorrentCreatorController", "Invalid sourceFiles"));
+            uniquePaths.insert(duplicateKey);
+            paths.append(path);
+        }
+        return paths;
+    }
+
     QString taskStatusString(const std::shared_ptr<BitTorrent::TorrentCreationTask> task)
     {
         if (task->isFailed())
@@ -132,9 +187,36 @@ void TorrentCreatorController::addTaskAction()
 {
     requireParams({KEY_SOURCE_PATH});
 
+    const std::optional<PathList> sourceFiles = parseSourceFiles(params().contains(KEY_SOURCE_FILES), params().value(KEY_SOURCE_FILES));
+    const Path sourcePath {params()[KEY_SOURCE_PATH]};
+    if (sourceFiles)
+    {
+        const QDir sourceDir {sourcePath.data()};
+        QString validityPath = sourcePath.data();
+        bool isValidPath = !validityPath.contains(u'\0');
+#ifndef Q_OS_WIN
+        for (QChar &c : validityPath)
+        {
+            if ((c.unicode() < 32) || (c.unicode() == 127))
+                c = u'_';
+        }
+#endif
+        bool isRoot = sourceDir.isRoot();
+#ifdef Q_OS_WIN
+        const QString sourcePathData = sourcePath.data();
+        if (!isRoot && sourcePathData.startsWith(u"//"_s))
+        {
+            const qsizetype shareSeparator = sourcePathData.indexOf(u'/', 2);
+            isRoot = ((shareSeparator != -1) && (sourcePathData.indexOf(u'/', shareSeparator + 1) == -1));
+        }
+#endif
+        if (!isValidPath || !Path(validityPath).isValid() || !sourceDir.isAbsolute() || isRoot)
+            throw APIError(APIErrorType::BadParams, tr("Invalid sourcePath"));
+    }
+
     const BitTorrent::TorrentCreatorParams createTorrentParams
     {
-        .ignoreDotfiles = parseBool(params()[KEY_IGNORE_DOTFILES]).value_or(true),
+        .ignoreDotfiles = sourceFiles ? false : parseBool(params()[KEY_IGNORE_DOTFILES]).value_or(true),
         .isPrivate = parseBool(params()[KEY_PRIVATE]).value_or(false),
 #ifdef QBT_USES_LIBTORRENT2
         .torrentFormat = parseTorrentFormat(params()[KEY_FORMAT].toLower()),
@@ -144,12 +226,13 @@ void TorrentCreatorController::addTaskAction()
 #endif
         .pieceSize = parseInt(params()[KEY_PIECE_SIZE]).value_or(0),
         .hashingThreads = BitTorrent::Session::instance()->hashingThreads(),
-        .sourcePath = Path(params()[KEY_SOURCE_PATH]),
+        .sourcePath = sourcePath,
         .torrentFilePath = Path(params()[KEY_TORRENT_FILE_PATH]),
         .comment = params()[KEY_COMMENT],
         .source = params()[KEY_SOURCE],
         .trackers = parseUrls(params()[KEY_TRACKERS]),
-        .urlSeeds = parseUrls(params()[KEY_URL_SEEDS])
+        .urlSeeds = parseUrls(params()[KEY_URL_SEEDS]),
+        .sourceFiles = sourceFiles
     };
 
     const bool startSeeding = parseBool(params()[u"startSeeding"_s]).value_or(createTorrentParams.torrentFilePath.isEmpty());
@@ -191,6 +274,14 @@ void TorrentCreatorController::statusAction()
 #endif
             {KEY_STATUS, taskStatusString(task)},
         };
+
+        if (task->params().sourceFiles)
+        {
+            QJsonArray sourceFiles;
+            for (const Path &path : *task->params().sourceFiles)
+                sourceFiles.append(path.data());
+            taskJson[KEY_SOURCE_FILES] = sourceFiles;
+        }
 
         if (!task->params().comment.isEmpty())
             taskJson[KEY_COMMENT] = task->params().comment;

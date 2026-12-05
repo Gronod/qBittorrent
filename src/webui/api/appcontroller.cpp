@@ -1337,10 +1337,15 @@ void AppController::getDirectoryContentAction()
         throw APIError(APIErrorType::BadParams, tr("Invalid mode, allowed values: %1").arg(u"all, dirs, files"_s));
     };
 
+    const bool includeHidden {Utils::String::parseBool(params()[u"includeHidden"_s]).value_or(false)};
     const bool withMetadata {Utils::String::parseBool(params()[u"withMetadata"_s]).value_or(false)};
 
+    QDir::Filters filters = (QDir::NoDotAndDotDot | parseDirectoryContentMode(visibility));
+    if (includeHidden)
+        filters |= QDir::Hidden;
+
     QJsonArray ret;
-    QDirIterator it {dirPath, (QDir::NoDotAndDotDot | parseDirectoryContentMode(visibility))};
+    QDirIterator it {dirPath, filters};
     while (it.hasNext())
     {
         if (withMetadata)

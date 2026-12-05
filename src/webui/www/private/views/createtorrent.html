@@ -22,6 +22,36 @@
         flex-grow: 1;
     }
 
+    #selectFilesHelp {
+        color: var(--color-text-disabled);
+        display: block;
+        margin-left: 22px;
+    }
+
+    #explicitSelectionPanel {
+        margin-top: 6px;
+    }
+
+    #selectedFilesActions {
+        align-items: center;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+
+    #selectedFilesList {
+        border: 1px solid var(--color-border-default);
+        border-radius: 3px;
+        margin-top: 4px;
+        max-height: 110px;
+        overflow-y: auto;
+        padding: 4px 6px;
+    }
+
+    #selectedFilesList li {
+        overflow-wrap: anywhere;
+    }
+
     #createTorrentButton {
         margin-top: 12px;
         margin-bottom: 12px;
@@ -34,6 +64,19 @@
         <div id="sourcePathBox">
             <label for="sourcePath">QBT_TR_HTML(Path:)QBT_TR[CONTEXT=TorrentCreator]</label>
             <input type="text" id="sourcePath" name="sourcePath" class="pathFile">
+        </div>
+        <div>
+            <input type="checkbox" id="explicitFileSelection">
+            <label for="explicitFileSelection" title="QBT_TR_HTML(Choose individual files below the folder instead of adding the complete file or folder.)QBT_TR[CONTEXT=TorrentCreator]">QBT_TR_HTML(Select individual files within a folder)QBT_TR[CONTEXT=TorrentCreator]</label>
+            <small id="selectFilesHelp">QBT_TR_HTML(In this mode, the path must be an existing non-root folder and only the chosen files below it are included.)QBT_TR[CONTEXT=TorrentCreator]</small>
+        </div>
+        <div id="explicitSelectionPanel" hidden>
+            <div id="selectedFilesActions">
+                <button type="button" id="selectFilesButton">QBT_TR_HTML(Select files...)QBT_TR[CONTEXT=TorrentCreator]</button>
+                <button type="button" id="clearSelectedFilesButton">QBT_TR_HTML(Clear)QBT_TR[CONTEXT=TorrentCreator]</button>
+                <span id="selectedFilesCount" aria-live="polite"></span>
+            </div>
+            <ul id="selectedFilesList" aria-label="QBT_TR_HTML(Selected files)QBT_TR[CONTEXT=TorrentCreator]"></ul>
         </div>
     </fieldset>
     <fieldset class="settings">
@@ -140,6 +183,81 @@
             return option;
         };
 
+        let selectedFiles = [];
+
+        const isExplicitSelectionEnabled = () => {
+            return document.getElementById("explicitFileSelection").checked === true;
+        };
+
+        const updateSelectedFilesUi = () => {
+            const count = document.getElementById("selectedFilesCount");
+            if (selectedFiles.length === 0)
+                count.textContent = "QBT_TR_JS(No files selected)QBT_TR[CONTEXT=TorrentCreator]";
+            else if (selectedFiles.length === 1)
+                count.textContent = "QBT_TR_JS(1 file selected)QBT_TR[CONTEXT=TorrentCreator]";
+            else
+                count.textContent = "QBT_TR_JS(%1 files selected)QBT_TR[CONTEXT=TorrentCreator]".replace("%1", String(selectedFiles.length));
+
+            const selectButton = document.getElementById("selectFilesButton");
+            selectButton.textContent = (selectedFiles.length === 0)
+                ? "QBT_TR_JS(Select files...)QBT_TR[CONTEXT=TorrentCreator]"
+                : "QBT_TR_JS(Edit selection...)QBT_TR[CONTEXT=TorrentCreator]";
+            document.getElementById("clearSelectedFilesButton").disabled = selectedFiles.length === 0;
+
+            const fragment = document.createDocumentFragment();
+            for (const file of selectedFiles) {
+                const item = document.createElement("li");
+                item.textContent = file;
+                fragment.append(item);
+            }
+            document.getElementById("selectedFilesList").replaceChildren(fragment);
+        };
+
+        const updateExplicitSelectionMode = () => {
+            const enabled = isExplicitSelectionEnabled();
+            document.getElementById("explicitSelectionPanel").hidden = enabled === false;
+            document.getElementById("ignoreDotfiles").disabled = enabled;
+            updateSelectedFilesUi();
+        };
+
+        const validateExplicitSourcePath = () => {
+            const sourcePathInput = document.getElementById("sourcePath");
+            const parsedPath = window.qBittorrent.PathBrowser.parsePath(sourcePathInput.value);
+            if (parsedPath === null) {
+                alert("QBT_TR_JS(Enter an absolute folder path before selecting files.)QBT_TR[CONTEXT=TorrentCreator]");
+                sourcePathInput.focus();
+                return null;
+            }
+            if (window.qBittorrent.PathBrowser.isFilesystemRoot(parsedPath)) {
+                alert("QBT_TR_JS(The folder path must not be a filesystem root.)QBT_TR[CONTEXT=TorrentCreator]");
+                sourcePathInput.focus();
+                return null;
+            }
+            return parsedPath;
+        };
+
+        const openFileSelector = () => {
+            if (validateExplicitSourcePath() === null)
+                return;
+
+            const sourcePath = document.getElementById("sourcePath").value;
+            window.qBittorrent.PathBrowser.open({
+                path: sourcePath,
+                mode: "all",
+                multiple: true,
+                rootPath: sourcePath,
+                includeHidden: true,
+                selectedFiles: [...selectedFiles],
+                onSelect: (files) => {
+                    if (Array.isArray(files) === false)
+                        return;
+
+                    selectedFiles = files;
+                    updateSelectedFilesUi();
+                }
+            });
+        };
+
         const init = () => {
             const pieceSizeSelect = document.getElementById("pieceSize");
             pieceSizeSelect.appendChild(createSizeOption(0));
@@ -157,41 +275,79 @@
                 });
             }
 
+            document.getElementById("explicitFileSelection").addEventListener("change", (event) => {
+                updateExplicitSelectionMode();
+            });
+            document.getElementById("selectFilesButton").addEventListener("click", (event) => {
+                openFileSelector();
+            });
+            document.getElementById("clearSelectedFilesButton").addEventListener("click", (event) => {
+                selectedFiles = [];
+                updateSelectedFilesUi();
+            });
+            document.getElementById("sourcePath").addEventListener("input", (event) => {
+                selectedFiles = [];
+                updateSelectedFilesUi();
+            });
+
             document.getElementById("createTorrentForm").addEventListener("submit", (e) => {
                 e.preventDefault();
                 submit();
             });
 
             loadPreference();
+            updateExplicitSelectionMode();
             window.qBittorrent.pathAutofill.attachPathAutofill();
             window.qBittorrent.PathBrowser.attachPathBrowser();
         };
 
-        const submit = () => {
+        const submit = async () => {
+            const explicitSelection = isExplicitSelectionEnabled();
+            if (explicitSelection === true) {
+                if (validateExplicitSourcePath() === null)
+                    return;
+                if (selectedFiles.length === 0) {
+                    alert("QBT_TR_JS(Select at least one file.)QBT_TR[CONTEXT=TorrentCreator]");
+                    return;
+                }
+            }
+
             document.getElementById("ignoreDotfilesHidden").value = document.getElementById("ignoreDotfiles").checked ? "true" : "false";
             document.getElementById("privateTorrentHidden").value = document.getElementById("privateTorrent").checked ? "true" : "false";
             document.getElementById("startSeedingHidden").value = document.getElementById("startSeeding").checked ? "true" : "false";
             document.getElementById("optimizeAlignmentHidden").value = document.getElementById("optimizeAlignment").checked ? "true" : "false";
 
-            document.getElementById("download_spinner").style.display = "block";
+            const spinner = document.getElementById("download_spinner");
+            spinner.style.display = "block";
 
             const formData = new FormData(document.getElementById("createTorrentForm"));
             if (formData.has("trackers"))
                 formData.set("trackers", formatUrls(formData.get("trackers")));
             if (formData.has("urlSeeds"))
                 formData.set("urlSeeds", formatUrls(formData.get("urlSeeds")));
+            if (explicitSelection === true)
+                formData.set("sourceFiles", JSON.stringify(selectedFiles));
 
-            fetch("api/v2/torrentcreator/addTask", {
-                method: "POST",
-                body: formData
-            }).then((response) => {
+            try {
+                const response = await fetch("api/v2/torrentcreator/addTask", {
+                    method: "POST",
+                    body: formData
+                });
                 if (!response.ok) {
-                    alert("QBT_TR_JS(Unable to create torrent.)QBT_TR[CONTEXT=TorrentCreator]");
+                    const errorText = await response.text();
+                    alert((errorText === "")
+                        ? "QBT_TR_JS(Unable to create torrent.)QBT_TR[CONTEXT=TorrentCreator]"
+                        : errorText);
                     return;
                 }
                 window.qBittorrent.Client.closeWindow(document.getElementById("createTorrentPage"));
-            });
-
+            }
+            catch {
+                alert("QBT_TR_JS(Unable to create torrent.)QBT_TR[CONTEXT=TorrentCreator]");
+            }
+            finally {
+                spinner.style.display = "none";
+            }
         };
 
         const savePreferences = () => {

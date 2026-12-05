@@ -1009,6 +1009,15 @@ td.statusBarSeparator {
     color: var(--color-text-white);
 }
 
+.pathBrowserEntrySelected {
+    box-shadow: inset 3px 0 var(--color-accent-blue);
+}
+
+.pathBrowserEntrySelected .pathBrowserEntryIcon::before {
+    content: "✓";
+    font-weight: bold;
+}
+
 .pathBrowserEntry > span:last-child {
     overflow: hidden;
     text-overflow: ellipsis;
